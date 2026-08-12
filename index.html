@@ -212,8 +212,8 @@
     display: block;
     background: transparent;
     image-rendering: pixelated;
-    box-shadow: 0 0 30px rgba(0,0,0,0.6);
-    border: 1px solid #1c1c14;
+    /* no border/box-shadow: the canvas fades its own edges into dust, and a
+       rectangular CSS outline would put the hard border straight back */
   }
   #map-3d-wrapper {
     perspective: 900px;
@@ -952,6 +952,88 @@ function drawUnit(ctx, u, houseKey) {
   }
 }
 
+// ============================================================
+// Edge fog — the hex grid stops on a hard saw-toothed rectangle, so the
+// border of the discovered map is dissolved into a band of drifting dust:
+// a haze pass tints the outer tiles, then a ragged mask erases them into
+// the sky behind the canvas.
+// ============================================================
+const FOG_BAND = HEX * 2.8;        // how far inland the haze reaches
+const FOG_PAD = 12;                // slack so drift never uncovers a corner
+const FOG_SCALE = 2;               // layers built at half res — fog is blurry anyway
+const FOG_TINT = [206, 162, 104];  // warm dust, sampled off the sand tiles
+
+function smoothstep(t) { return t * t * (3 - 2 * t); }
+
+function valueNoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const u = smoothstep(x - xi), v = smoothstep(y - yi);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi);
+  const c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  const top = a + (b - a) * u;
+  const bot = c + (d - c) * u;
+  return top + (bot - top) * v;
+}
+function fogNoise(x, y) {
+  return 0.6 * valueNoise(x, y) +
+         0.3 * valueNoise(x * 2.3 + 5.2, y * 2.3 + 1.7) +
+         0.1 * valueNoise(x * 4.7 + 9.1, y * 4.7 + 7.3);
+}
+
+let fogMask = null, fogHaze = null;
+
+function buildFogLayers() {
+  const w = Math.ceil((MAP_W + FOG_PAD * 2) / FOG_SCALE);
+  const h = Math.ceil((MAP_H + FOG_PAD * 2) / FOG_SCALE);
+  fogMask = document.createElement('canvas');
+  fogHaze = document.createElement('canvas');
+  fogMask.width = fogHaze.width = w;
+  fogMask.height = fogHaze.height = h;
+  const maskCtx = fogMask.getContext('2d');
+  const hazeCtx = fogHaze.getContext('2d');
+  const maskImg = maskCtx.createImageData(w, h);
+  const hazeImg = hazeCtx.createImageData(w, h);
+  const NS = 0.055; // noise scale — rolling dust banks a couple of hexes across
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const mx = x * FOG_SCALE - FOG_PAD, my = y * FOG_SCALE - FOG_PAD;
+      const edge = Math.min(mx, my, MAP_W - mx, MAP_H - my);
+      let t = edge <= 0 ? 1 : edge >= FOG_BAND ? 0 : smoothstep(1 - edge / FOG_BAND);
+      // wobble the band with noise, but only in its middle: the outermost
+      // ring must always erase fully and the inland side must stay clear
+      const wobble = 4 * t * (1 - t);
+      t = Math.max(0, Math.min(1, t + (fogNoise(x * NS, y * NS) - 0.5) * 1.5 * wobble));
+      const i = (y * w + x) * 4;
+      maskImg.data[i + 3] = Math.round(255 * smoothstep(t));
+      hazeImg.data[i] = FOG_TINT[0];
+      hazeImg.data[i + 1] = FOG_TINT[1];
+      hazeImg.data[i + 2] = FOG_TINT[2];
+      // haze thickens further inland than the mask erases, so the dust is
+      // still visible over solid tiles instead of only over what's cut away
+      hazeImg.data[i + 3] = Math.round(220 * smoothstep(Math.min(1, t * 1.7)));
+    }
+  }
+  maskCtx.putImageData(maskImg, 0, 0);
+  hazeCtx.putImageData(hazeImg, 0, 0);
+}
+buildFogLayers();
+
+function drawEdgeFog(ctx, now) {
+  if (!fogMask) return;
+  const w = fogMask.width * FOG_SCALE, h = fogMask.height * FOG_SCALE;
+  // the two layers drift on different periods so the border keeps churning
+  const hx = Math.sin(now / 4200) * 4, hy = Math.cos(now / 5300) * 3;
+  const mx = Math.sin(now / 6100 + 1.7) * 3, my = Math.cos(now / 4700 + 0.6) * 3;
+  ctx.save();
+  ctx.globalAlpha = 0.85 + 0.15 * Math.sin(now / 3300);
+  ctx.drawImage(fogHaze, -FOG_PAD + hx, -FOG_PAD + hy, w, h);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.drawImage(fogMask, -FOG_PAD + mx, -FOG_PAD + my, w, h);
+  ctx.restore();
+}
+
 let cinemaTime0 = 0;
 function drawRing(ctx, col, row, radius, color, width) {
   const [cx, cy] = hexCenter(col, row);
@@ -981,6 +1063,9 @@ function renderMap(now) {
       if (u.team === highlightTeam) drawRing(mctx, u.col, u.row, pulse, '#fff4c2', 3);
     }
   }
+
+  // last pass: everything already drawn gets fogged away at the borders
+  drawEdgeFog(mctx, now);
 }
 
 function mapLoop(now) {
